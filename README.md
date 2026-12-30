@@ -19,6 +19,12 @@
 
 全局快照包含已就绪的无人加载和弱加载区块。已卸载的区块沿用之前清单中的记录，从未收录且当前未加载的区块没有快照。需要覆盖整个世界时请用完全备份。
 
+## 下载与权限
+
+[下载 JAR 和插件，查看安装步骤](https://github.com/yhaa233/machine-state/releases/tag/v0.1.0-alpha%2B1.21.11)。已安装该版本 JAR 时，只需更新 `machine_state.py` 并重载插件。
+
+插件 `0.6.2-alpha` 默认允许所有玩家查看帮助、使用粘液球、创建区域备份。查看列表、回档、删除、全局与完全备份、自动任务等需要 MCDR admin 及以上、Minecraft OP 等级 ≥ 2 或控制台权限。详见[权限配置与示例](docs/commands.md#命令权限)。
+
 ## 构建与安装
 
 1. 使用 JDK 25 在仓库根目录构建，编译目标为 Java 21。首次构建需要下载依赖。
@@ -26,13 +32,13 @@
    - Linux 或 macOS 运行 `./gradlew build`。
 2. 为 Minecraft 1.21.11 服务端安装 Fabric Loader 和 Fabric API。将 `build/libs/machine-state-0.1.0-alpha+1.21.11.jar` 放入服务端的 `mods/`。
 3. 将 [machine_state.py](mcdr/machine_state.py) 放入 MCDReforged 2.12.0 或更高版本的 `plugins/`。检查 MCDR 工作目录，确保插件和模组都能读写世界目录旁的 `machine-state/`。
-4. 启动或重启服务端并加载插件。进入游戏后用有 helper 权限的账号输入 `!!ms help` 和 `!!ms auto help`。更新已加载的 Python 插件时可用 `!!MCDR plugin reload machine_state`，更新模组需重启服务端。
+4. 启动或重启服务端并加载插件。进入游戏后用管理员账号输入 `!!ms help` 和 `!!ms auto help`。更新已加载的 Python 插件时可用 `!!MCDR plugin reload machine_state`，更新模组需重启服务端。
 
 开发环境使用 Fabric Loader 0.20.1、Fabric API 0.141.7+1.21.11。可选的假人功能使用 Carpet，测试版本为 1.4.194。
 
 ## 第一次备份
 
-在测试世界靠近机器，输入 `!!ms wand on`，手持粘液球左键、右键各选一个对角点。用 `!!ms wand info` 检查范围，确认区块已加载后逐条执行。
+用管理员账号在测试世界靠近机器，输入 `!!ms wand on`，手持粘液球左键、右键各选一个对角点。用 `!!ms wand info` 检查范围，确认区块已加载后逐条执行。
 
 ```text
 !!ms jmake drill_01

@@ -30,13 +30,39 @@ from mcdreforged.api.all import (
 
 PLUGIN_METADATA = {
     'id': 'machine_state',
-    'version': '0.6.1-alpha',
+    'version': '0.6.2-alpha',
     'author': 'yhaa233',
     'name': 'Machine State',
     'dependencies': {'mcdreforged': '>=2.12.0'},
 }
 
-MIN_PERMISSION = PermissionLevel.HELPER
+MCDR_LEVEL_NAMES = {
+    'guest': 0,
+    'user': 1,
+    'helper': 2,
+    'admin': 3,
+    'owner': 4,
+}
+MCDR_LEVEL_LABELS = {0: 'guest', 1: 'user', 2: 'helper', 3: 'admin', 4: 'owner'}
+DEFAULT_PERMISSION_CONFIG = {
+    'basic_mcdr_level': 0,
+    'admin_mcdr_level': 3,
+    'allow_mc_op': True,
+    'mc_op_level': 2,
+    'basic_commands': ['help', 'wand', 'jmake', 'pmake'],
+    'admin_commands': [
+        'auto',
+        'make', 'amake',
+        'list', 'listj', 'listu', 'lista',
+        'showg', 'showj', 'showu', 'showa',
+        'back', 'backg', 'backj', 'backu', 'backa',
+        'del', 'delg', 'delj', 'delu', 'dela',
+        'delp', 'delgp', 'deljp', 'delap',
+        'confirm', 'abort',
+        'inspect', 'restore',
+    ],
+}
+DEFAULT_CONFIG = {'permissions': DEFAULT_PERMISSION_CONFIG}
 NAME_RE = re.compile(r'[A-Za-z0-9_-]{1,48}')
 PLAYER_RE = re.compile(r'[A-Za-z0-9_]{1,32}')
 SHA256_RE = re.compile(r'[0-9a-f]{64}')
@@ -93,11 +119,92 @@ HELP = (
 _server_working_dir = Path('server')
 _catalog_root = _server_working_dir / 'machine-state'
 _state_lock = threading.Lock()
+_ops_cache_lock = threading.Lock()
+_ops_cache_key = None  # (path_str, mtime_ns, size)
+_ops_cache_map = {}  # lower(player_name) -> int op level
+_perm_config = DEFAULT_PERMISSION_CONFIG
 _pending_op = None  # dict: action, kind, name, created_at, caller, owner, expires_at
 _countdown_abort = None  # threading.Event while 10s rollback countdown is active
 _countdown_meta = None
 _active_all_op = None  # e.g. 'amake 1' / 'backa 1' / 'dela 1'
 _flush_state = None  # dict while waiting for server flush before amake
+
+
+def _parse_level(value, *, op=False):
+    if isinstance(value, str):
+        value = value.strip().lower()
+        if not op and value in MCDR_LEVEL_NAMES:
+            return MCDR_LEVEL_NAMES[value]
+        if value.isdecimal():
+            value = int(value)
+    if type(value) is not int or not (int(op) <= value <= 4):
+        raise ValueError(f'无效权限等级 {value!r}')
+    return value
+
+
+def _parse_cmd_list(value):
+    if not isinstance(value, list) or not all(isinstance(k, str) and k.strip() for k in value):
+        raise ValueError('命令权限列表必须由非空字符串组成')
+    return {k.strip().lower() for k in value}
+
+
+def set_permission_config(raw=None):
+    global _perm_config
+    src = DEFAULT_CONFIG if raw is None else raw
+    if isinstance(src, dict):
+        src = src.get('permissions', src)
+    if not isinstance(src, dict):
+        raise ValueError('permissions 必须是 JSON 对象')
+    cfg = {**DEFAULT_PERMISSION_CONFIG, **src}
+    if not isinstance(cfg['allow_mc_op'], bool):
+        raise ValueError('allow_mc_op 必须是 true 或 false')
+    # Only explicitly listed basic commands are public. An explicit admin rule wins.
+    basic = _parse_cmd_list(cfg['basic_commands'])
+    admin = _parse_cmd_list(src.get('admin_commands', []))
+    _perm_config = {
+        'basic_mcdr_level': _parse_level(cfg['basic_mcdr_level']),
+        'admin_mcdr_level': _parse_level(cfg['admin_mcdr_level']),
+        'allow_mc_op': cfg['allow_mc_op'],
+        'mc_op_level': _parse_level(cfg['mc_op_level'], op=True),
+        'basic_commands': basic - admin,
+    }
+    return _perm_config
+
+
+def get_mc_op_level(player):
+    global _ops_cache_key, _ops_cache_map
+    if not player or not isinstance(player, str):
+        return 0
+    ops_path = _server_working_dir / 'ops.json'
+    try:
+        st = ops_path.stat()
+    except OSError:
+        with _ops_cache_lock:
+            _ops_cache_key = None
+            _ops_cache_map = {}
+        return 0
+    key = (str(ops_path), st.st_mtime_ns, st.st_size)
+    with _ops_cache_lock:
+        if _ops_cache_key == key:
+            return _ops_cache_map.get(player.lower(), 0)
+    parsed = {}
+    try:
+        entries = json.loads(ops_path.read_text(encoding='utf-8'))
+        if isinstance(entries, list):
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                name = entry.get('name')
+                if isinstance(name, str) and name:
+                    level = entry.get('level')
+                    if type(level) is int and 1 <= level <= 4:
+                        parsed[name.lower()] = level
+    except Exception:
+        parsed = {}
+    with _ops_cache_lock:
+        _ops_cache_key = key
+        _ops_cache_map = parsed
+        return _ops_cache_map.get(player.lower(), 0)
 
 
 def set_catalog_root(path):
@@ -106,14 +213,21 @@ def set_catalog_root(path):
 
 
 def set_server_working_dir(path):
-    global _server_working_dir
+    global _server_working_dir, _ops_cache_key, _ops_cache_map
     _server_working_dir = Path(path)
+    with _ops_cache_lock:
+        _ops_cache_key = None
+        _ops_cache_map = {}
 
 
 def reset_runtime_state():
-    global _pending_op, _countdown_abort, _countdown_meta, _active_all_op, _flush_state, _notify_enabled
+    global _pending_op, _countdown_abort, _countdown_meta, _active_all_op, _flush_state, _notify_enabled, _ops_cache_key, _ops_cache_map
     _worker_stop.set()
     _worker_wake.set()
+    set_permission_config(None)
+    with _ops_cache_lock:
+        _ops_cache_key = None
+        _ops_cache_map = {}
     with _jobs_lock:
         _jobs.clear()
         _notice_until.clear()
@@ -136,33 +250,46 @@ def reset_runtime_state():
         _flush_state = None
 
 
-def build_help_message():
+def build_help_message(source=None):
     def cmd_line(cmd, desc):
         return RTextList(
             RText(cmd, RColor.aqua).h('点击填充命令').c(RAction.suggest_command, cmd),
             RText('  ' + desc + '\n', RColor.gray),
         )
 
-    return RTextList(
-        RText('=== Machine State 使用帮助 ===\n', RColor.gold, RStyle.bold),
-        cmd_line('!!ms pmake 0 0 63 63 in 0 1', '在主世界(0)的 (0,0)-(63,63) 创建区域备份 1（-1下界 / 1末地）'),
-        cmd_line('!!ms make 1', '全局增量备份 1（覆盖所有已加载完整区块，包括无人和弱加载区块）'),
-        cmd_line('!!ms amake 1', '完全增量备份 1（包含全部世界与玩家数据，按内容去重）'),
-        cmd_line('!!ms jmake 1', '在当前维度创建覆盖粘液球选区的备份 1（左键点1 / 右键点2）'),
-        cmd_line('!!ms wand', '开关粘液球选区模式，也可用 on / off / clear / info'),
-        cmd_line('!!ms auto notify', '查看自动备份广播，使用 on/off 开关全服提示'),
-        cmd_line('!!ms auto help', '设置自动备份、过期清理和查看单独的自动列表'),
-        cmd_line('!!ms delp 1-15', '按槽位同时删除三类手动备份，限定类型用 delgp、delj、dela'),
-        cmd_line('!!ms list', '查看全局备份列表（含创建时间、点击回档与删除）'),
-        cmd_line('!!ms listj', '查看区域备份列表（含创建时间、点击回档与删除）'),
-        cmd_line('!!ms listu', '查看区域和全局回档前的 Undo（支持回档、详情和删除）'),
-        cmd_line('!!ms lista', '查看完全备份列表（含创建时间、点击回档与删除）'),
-        cmd_line('!!ms back 1', '回档注释为 1 的备份（需 confirm 确认与 10 秒倒计时）'),
-        cmd_line('!!ms backa 1', '回档完全备份 1（自动重启服务器进行彻底恢复）'),
-        cmd_line('!!ms confirm', '确认待执行的回档或删除操作'),
-        cmd_line('!!ms abort', '取消待确认或正在倒计时的回档操作'),
-        RText('提示: 全局/区域/完全备份分开存放；backa 会安全停服并完整恢复所有世界与玩家数据后再重启。', RColor.yellow),
-    )
+    examples = [
+        ('wand', '开关粘液球选区模式，也可用 on / off / clear / info'),
+        ('jmake 1', '在当前维度创建覆盖粘液球选区的区域备份 1（左键点1 / 右键点2）'),
+        ('pmake 0 0 63 63 in 0 1', '在主世界(0)的 (0,0)-(63,63) 创建区域备份 1（-1下界 / 1末地）'),
+        ('make 1', '全局增量备份 1（覆盖所有已加载完整区块，包括无人和弱加载区块）'),
+        ('amake 1', '完全增量备份 1（包含全部世界与玩家数据，按内容去重）'),
+        ('auto notify', '查看自动备份广播，使用 on/off 开关全服提示'),
+        ('auto help', '设置自动备份、过期清理和查看单独的自动列表'),
+        ('delp 1-15', '按槽位同时删除三类手动备份，限定类型用 delgp、delj、dela'),
+        ('list', '查看全局备份列表（含创建时间、点击回档与删除）'),
+        ('listj', '查看区域备份列表（含创建时间、点击回档与删除）'),
+        ('listu', '查看区域和全局回档前的 Undo（支持回档、详情和删除）'),
+        ('lista', '查看完全备份列表（含创建时间、点击回档与删除）'),
+        ('back 1', '回档注释为 1 的备份（需 confirm 确认与 10 秒倒计时）'),
+        ('backa 1', '回档完全备份 1（自动重启服务器进行彻底恢复）'),
+        ('confirm', '确认待执行的回档或删除操作'),
+        ('abort', '取消待确认或正在倒计时的回档操作'),
+    ]
+    parts = [RText('=== Machine State 使用帮助 ===\n', RColor.gold, RStyle.bold)]
+    admin = source is None or has_admin_access(source)
+    cfg = _perm_config
+    for command, desc in examples:
+        if admin or can_use_command(source, command.split()[0]):
+            parts.append(cmd_line('!!ms ' + command, desc))
+    if cfg is None:
+        hint = '权限配置错误，仅允许控制台操作。'
+    else:
+        basic = MCDR_LEVEL_LABELS[cfg['basic_mcdr_level']]
+        manager = MCDR_LEVEL_LABELS[cfg['admin_mcdr_level']]
+        op = f' 或 OP≥{cfg["mc_op_level"]}' if cfg['allow_mc_op'] else ''
+        hint = f'基础命令需 MCDR {basic} 及以上，管理命令需 MCDR {manager} 及以上{op}。'
+    parts.append(RText(hint, RColor.yellow))
+    return RTextList(*parts)
 
 
 def _check_name(name):
@@ -1323,8 +1450,73 @@ def _execute_all_restore(server, name, kind='all'):
             _end_all_op(op_label)
 
 
-def has_access(source):
-    return source.is_console or source.has_permission(MIN_PERMISSION)
+def has_admin_access(source):
+    if source.is_console:
+        return True
+    cfg = _perm_config
+    if cfg is None:
+        return False
+    if source.has_permission(cfg['admin_mcdr_level']):
+        return True
+    if cfg['allow_mc_op'] and source.is_player and getattr(source, 'player', None):
+        return get_mc_op_level(source.player) >= cfg['mc_op_level']
+    return False
+
+
+def has_basic_access(source):
+    if source.is_console or has_admin_access(source):
+        return True
+    return _perm_config is not None and source.has_permission(_perm_config['basic_mcdr_level'])
+
+
+def can_use_command(source, cmd):
+    if _perm_config and cmd in _perm_config['basic_commands']:
+        return has_basic_access(source)
+    return has_admin_access(source)
+
+
+def _cmd_req(cmd):
+    def _check(src):
+        return can_use_command(src, cmd)
+    return _check
+
+
+def _deny_reason(cmd):
+    cfg = _perm_config
+    if cfg is None:
+        return '权限配置加载失败，仅允许控制台操作'
+    if cmd in cfg['basic_commands']:
+        lv = cfg['basic_mcdr_level']
+        label = MCDR_LEVEL_LABELS.get(lv, str(lv))
+        return f'权限不足：需要 MCDR {label}({lv}) 及以上权限'
+    lv = cfg['admin_mcdr_level']
+    label = MCDR_LEVEL_LABELS.get(lv, str(lv))
+    if cfg['allow_mc_op']:
+        return f'权限不足：需要 Minecraft OP≥{cfg["mc_op_level"]} 或 MCDR {label}({lv}) 及以上权限'
+    return f'权限不足：需要 MCDR {label}({lv}) 及以上权限'
+
+
+def _cmd_deny(cmd):
+    def _msg():
+        return _deny_reason(cmd)
+    return _msg
+
+
+class _PermLiteral(Literal):
+    def __init__(self, name, perm_check):
+        super().__init__(name)
+        self._perm_check = perm_check
+
+    def _get_suggestions(self, context):
+        if not self._perm_check(context.source):
+            return []
+        return super()._get_suggestions(context)
+
+
+def _cmd_node(name, perm_key=None):
+    key = perm_key or name
+    req = _cmd_req(key)
+    return _PermLiteral(name, req).requires(req, _cmd_deny(key))
 
 
 def _caller(source):
@@ -1344,7 +1536,9 @@ def _execute(source, fn):
 
 
 def _send_help(source):
-    source.reply(build_help_message())
+    if not can_use_command(source, 'help'):
+        return source.reply(_deny_reason('help'))
+    source.reply(build_help_message(source))
 
 
 def _on_pmake(source, ctx):
@@ -1463,8 +1657,9 @@ def _request_op(source, action, kind, name):
         if _active_all_op is not None:
             source.reply(RText(f'[MachineState] 当前正在执行完全备份操作 ({_active_all_op})，请稍后再试', RColor.red))
             return
-        if _pending_op and _pending_op['action'] in ('batch', 'retention') and time.monotonic() <= _pending_op['expires_at']:
-            source.reply('已有待确认批量操作，请先确认或取消')
+        if (_pending_op and time.monotonic() <= _pending_op['expires_at']
+                and (_pending_op['owner'] != _owner(source) or _pending_op['action'] in ('batch', 'retention'))):
+            source.reply('已有待确认操作，请先确认或取消')
             return
         _pending_op = {
             'action': action,
@@ -1536,8 +1731,8 @@ def _on_confirm(source):
             source.reply(RText('[MachineState] 当前没有待确认的操作', RColor.yellow))
             return
         op = _pending_op
-        if op['action'] in ('batch', 'retention') and op['owner'] != _owner(source):
-            source.reply('请由发起人确认批量操作')
+        if op['owner'] != _owner(source):
+            source.reply('请由发起人确认操作')
             return
         _pending_op = None
         if time.monotonic() > op['expires_at']:
@@ -2095,7 +2290,7 @@ def _auto_action(source, action, suffix, value):
 
 
 def _auto_commands():
-    root = Literal('auto').runs(_status)
+    root = _cmd_node('auto').runs(_status)
     root.then(Literal('help').runs(lambda src: src.reply(AUTO_HELP)))
     root.then(Literal('status').runs(_status))
     root.then(Literal('notify').runs(lambda src: _notify_command(src))
@@ -2128,100 +2323,100 @@ def _auto_commands():
 def build_command_tree():
     root = (
         Literal('!!ms')
-        .requires(has_access, lambda: '权限不足：需要助手(helper)及以上权限')
+        .requires(has_basic_access, lambda: _deny_reason('help'))
         .runs(_send_help)
         .on_error(UnknownCommand, lambda src, err: src.reply(RText('未知子命令，输入 !!ms help 查看使用示例', RColor.red)), handled=True)
         .on_error(UnknownArgument, lambda src, err: src.reply(RText(f'参数格式错误: {err}，输入 !!ms help 查看使用示例', RColor.red)), handled=True)
-        .then(Literal('help').runs(_send_help))
+        .then(_cmd_node('help').runs(_send_help))
         .then(_auto_commands())
         .then(
-            Literal('list')
+            _cmd_node('list')
             .runs(lambda src: _on_list(src, 'global', 1))
             .then(Integer('page').runs(lambda src, ctx: _on_list(src, 'global', ctx['page'])))
         )
         .then(
-            Literal('listu')
+            _cmd_node('listu')
             .runs(lambda src: _on_list(src, 'undo', 1))
             .then(Integer('page').runs(lambda src, ctx: _on_list(src, 'undo', ctx['page'])))
         )
-        .then(Literal('backu').then(
+        .then(_cmd_node('backu').then(
             Text('name').suggests(_suggest_undo_names).runs(lambda src, ctx: _request_op(src, 'restore', 'undo', ctx['name']))
         ))
-        .then(Literal('delu').then(
+        .then(_cmd_node('delu').then(
             Text('name').suggests(_suggest_undo_names).runs(lambda src, ctx: _request_op(src, 'delete', 'undo', ctx['name']))
         ))
-        .then(Literal('showu').then(
+        .then(_cmd_node('showu').then(
             Text('name').suggests(_suggest_undo_names).runs(lambda src, ctx: _on_show(src, 'undo', ctx['name']))
         ))
         .then(
-            Literal('listj')
+            _cmd_node('listj')
             .runs(lambda src: _on_list(src, 'region', 1))
             .then(Integer('page').runs(lambda src, ctx: _on_list(src, 'region', ctx['page'])))
         )
         .then(
-            Literal('lista')
+            _cmd_node('lista')
             .runs(lambda src: _on_list(src, 'all', 1))
             .then(Integer('page').runs(lambda src, ctx: _on_list(src, 'all', ctx['page'])))
         )
         .then(
-            Literal('back').then(
+            _cmd_node('back').then(
                 Text('name').suggests(_suggest_all_names).runs(lambda src, ctx: _request_op(src, 'restore', 'auto', ctx['name']))
             )
         )
         .then(
-            Literal('backg').then(
+            _cmd_node('backg').then(
                 Text('name').suggests(_suggest_global_names).runs(lambda src, ctx: _request_op(src, 'restore', 'global', ctx['name']))
             )
         )
         .then(
-            Literal('backj').then(
+            _cmd_node('backj').then(
                 Text('name').suggests(_suggest_region_names).runs(lambda src, ctx: _request_op(src, 'restore', 'region', ctx['name']))
             )
         )
         .then(
-            Literal('backa').then(
+            _cmd_node('backa').then(
                 Text('name').suggests(_suggest_full_names).runs(lambda src, ctx: _request_op(src, 'restore', 'all', ctx['name']))
             )
         )
         .then(
-            Literal('del').then(
+            _cmd_node('del').then(
                 Text('name').suggests(_suggest_all_names).runs(lambda src, ctx: _request_op(src, 'delete', 'auto', ctx['name']))
             )
         )
         .then(
-            Literal('delg').then(
+            _cmd_node('delg').then(
                 Text('name').suggests(_suggest_global_names).runs(lambda src, ctx: _request_op(src, 'delete', 'global', ctx['name']))
             )
         )
         .then(
-            Literal('delj').then(
+            _cmd_node('delj').then(
                 Text('name').suggests(_suggest_region_names).runs(lambda src, ctx: _request_op(src, 'delete', 'region', ctx['name']))
             )
         )
         .then(
-            Literal('dela').then(
+            _cmd_node('dela').then(
                 Text('name').suggests(_suggest_full_names).runs(lambda src, ctx: _request_op(src, 'delete', 'all', ctx['name']))
             )
         )
         .then(
-            Literal('showg').then(
+            _cmd_node('showg').then(
                 Text('name').suggests(_suggest_global_names).runs(lambda src, ctx: _on_show(src, 'global', ctx['name']))
             )
         )
         .then(
-            Literal('showj').then(
+            _cmd_node('showj').then(
                 Text('name').suggests(_suggest_region_names).runs(lambda src, ctx: _on_show(src, 'region', ctx['name']))
             )
         )
         .then(
-            Literal('showa').then(
+            _cmd_node('showa').then(
                 Text('name').suggests(_suggest_full_names).runs(lambda src, ctx: _on_show(src, 'all', ctx['name']))
             )
         )
-        .then(Literal('confirm').runs(_on_confirm))
-        .then(Literal('abort').runs(_on_abort))
+        .then(_cmd_node('confirm').runs(_on_confirm))
+        .then(_cmd_node('abort').runs(_on_abort))
         .then(
-            Literal('pmake').then(
+            _cmd_node('pmake').then(
                 Integer('x1').then(
                     Integer('z1').then(
                         Integer('x2').then(
@@ -2237,11 +2432,11 @@ def build_command_tree():
                 )
             )
         )
-        .then(Literal('make').then(Text('name').runs(_on_make)))
-        .then(Literal('amake').then(Text('name').runs(_on_amake)))
-        .then(Literal('jmake').then(Text('name').runs(_on_jmake)))
+        .then(_cmd_node('make').then(Text('name').runs(_on_make)))
+        .then(_cmd_node('amake').then(Text('name').runs(_on_amake)))
+        .then(_cmd_node('jmake').then(Text('name').runs(_on_jmake)))
         .then(
-            Literal('wand')
+            _cmd_node('wand')
             .runs(lambda src: _on_wand(src, 'toggle'))
             .then(Literal('on').runs(lambda src: _on_wand(src, 'on')))
             .then(Literal('off').runs(lambda src: _on_wand(src, 'off')))
@@ -2250,20 +2445,27 @@ def build_command_tree():
         )
     )
     for cmd, suffix in (('delp', ''), ('delgp', 'g'), ('deljp', 'j'), ('delap', 'a')):
-        root.then(Literal(cmd).then(Text('range').runs(
+        root.then(_cmd_node(cmd).then(Text('range').runs(
             lambda src, ctx, s=suffix: _range_request(src, s, ctx['range']))))
     for dim in ('overworld', 'the_nether', 'the_end'):
-        root.then(
-            Literal(dim)
-            .then(Literal('inspect').then(Text('id').runs(lambda src, ctx, d=dim: _on_inspect(src, d, ctx['id']))))
-            .then(
-                Literal('restore').then(
-                    Text('id').then(
-                        Literal('CONFIRM').runs(lambda src, ctx, d=dim: _on_restore(src, d, ctx['id']))
+        def _make_dim_node(d):
+            def _dim_req(src):
+                return can_use_command(src, 'inspect') or can_use_command(src, 'restore')
+
+            return (
+                _PermLiteral(d, _dim_req)
+                .requires(_dim_req, _cmd_deny('restore'))
+                .then(_cmd_node('inspect').then(Text('id').runs(lambda src, ctx, dd=d: _on_inspect(src, dd, ctx['id']))))
+                .then(
+                    _cmd_node('restore').then(
+                        Text('id').then(
+                            Literal('CONFIRM').runs(lambda src, ctx, dd=d: _on_restore(src, dd, ctx['id']))
+                        )
                     )
                 )
             )
-        )
+
+        root.then(_make_dim_node(dim))
     return root
 
 
@@ -2320,6 +2522,20 @@ def on_load(server, old_module):
         working_dir = 'server'
     set_server_working_dir(working_dir)
     set_catalog_root(Path(working_dir) / 'machine-state')
+    try:
+        try:
+            loaded = server.load_config_simple('config.json', failure_policy='raise')
+        except FileNotFoundError:
+            loaded = DEFAULT_CONFIG
+            server.save_config_simple(loaded, file_name='config.json')
+        if not isinstance(loaded, dict) or 'permissions' not in loaded:
+            raise ValueError('config.json 缺少 permissions')
+        set_permission_config(loaded)
+    except Exception as exc:
+        # Never silently restore OP access or guest permissions on a bad config.
+        global _perm_config
+        _perm_config = None
+        _log_error(server, f'[MachineState] 权限配置加载失败，仅允许控制台操作，请修复后重载插件: {exc}')
     if _all_manifests_dir().is_dir() and not (_all_root() / 'catalog.json').is_file():
         try:
             _rebuild_all_catalog()

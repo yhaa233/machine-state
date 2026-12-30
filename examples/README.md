@@ -2,9 +2,9 @@
 
 [安装 / Installation](../README.md) · [命令参考 / Commands](../docs/commands.md)
 
-在测试世界逐条执行，等上一条完成后再继续。带尖括号的内容需要替换为列表中的实际名称。玩家需要 helper 或更高权限。
+在测试世界逐条执行，等上一条完成后再继续。带尖括号的内容需要替换为列表中的实际名称。默认所有玩家均可查看帮助、使用粘液球和创建手动区域备份。完成整套示例需要 MCDR admin 及以上或 OP 等级 ≥ 2。详见[权限说明](../docs/commands.md#命令权限)。
 
-Use a test world and run one command at a time. Wait for each operation to finish. Replace angle brackets and their contents with a name from the matching list. Players need helper permission or higher.
+Use a test world and run one command at a time. Wait for each operation to finish. Replace angle brackets and their contents with a name from the matching list. All players can use help, the selection wand and manual region saves by default. The full walkthrough requires MCDR admin or higher, or Minecraft OP level 2 or higher.
 
 ## 1. 粘液球选区 / Select a region
 

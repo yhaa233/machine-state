@@ -17,11 +17,12 @@ class _SyncInvoker:
 
 def _run_tree(tree, src, command):
     invoker = _SyncInvoker()
-    for exe in tree._entry_execute(src, command):
+    # MCDR 2.12 executes inline. Newer releases may return scheduled callbacks.
+    for exe in tree._entry_execute(src, command) or ():
         exe.scheduled_callback.invoke(invoker)
 
 
-def _make_source(is_console=False, is_player=False, player=None, perm=PermissionLevel.HELPER):
+def _make_source(is_console=False, is_player=False, player=None, perm=PermissionLevel.ADMIN):
     src = Mock()
     src.is_console = is_console
     src.is_player = is_player
@@ -80,6 +81,15 @@ class Commands(unittest.TestCase):
         ms.reset_runtime_state()
         self._tmp.cleanup()
 
+    def _write_ops(self, entries):
+        ops_path = self.server_dir / 'ops.json'
+        ops_path.write_text(json.dumps(entries), encoding='utf-8')
+        # Ensure mtime advances on filesystems with coarse timestamp granularity
+        st = ops_path.stat()
+        os_utime_ns = st.st_mtime_ns + 1_000_000
+        import os
+        os.utime(ops_path, ns=(os_utime_ns, os_utime_ns))
+
     def _write_catalog(self, kind, items):
         d = self.root / kind
         d.mkdir(parents=True, exist_ok=True)
@@ -87,10 +97,13 @@ class Commands(unittest.TestCase):
 
     def test_registration(self):
         server = Mock()
+        server.load_config_simple.side_effect = FileNotFoundError()
         server.get_mcdr_config.return_value = {'working_directory': str(self.root)}
         on_load(server, None)
         server.register_command.assert_called_once()
         server.register_help_message.assert_called_once()
+        server.save_config_simple.assert_called_once_with(ms.DEFAULT_CONFIG, file_name='config.json')
+        self.assertEqual(ms._perm_config['admin_mcdr_level'], 3)
 
     def test_pmake_make_jmake_wand(self):
         self.assertEqual(
@@ -135,7 +148,7 @@ class Commands(unittest.TestCase):
              'dimension': 'minecraft:overworld', 'lo': [0, -64, 0], 'hi': [15, 319, 15]}
         ])
         tree = build_command_tree()
-        src, _ = _make_source(is_player=True, player='Alex', perm=PermissionLevel.HELPER)
+        src, _ = _make_source(is_player=True, player='Alex', perm=PermissionLevel.ADMIN)
 
         _run_tree(tree, src, '!!ms list')
         global_plain = src.reply.call_args[0][0].to_plain_text()
@@ -189,7 +202,7 @@ class Commands(unittest.TestCase):
         now_ms = int(time.time() * 1000)
         self._write_catalog('global', [{'name': '1', 'created_at': now_ms, 'size_bytes': 1024, 'tick': 10}])
         tree = build_command_tree()
-        src, server = _make_source(is_player=True, player='Alex', perm=PermissionLevel.HELPER)
+        src, server = _make_source(is_player=True, player='Alex', perm=PermissionLevel.ADMIN)
 
         # 1. Start back -> abort during countdown
         ms.COUNTDOWN_SECONDS = 3
@@ -216,7 +229,7 @@ class Commands(unittest.TestCase):
         self._write_catalog('region', [{'name': '1', 'created_at': now_ms, 'size_bytes': 2048, 'tick': 20,
                                         'dimension': 'minecraft:overworld', 'lo': [0, 0, 0], 'hi': [1, 1, 1]}])
         tree = build_command_tree()
-        src, server = _make_source(is_player=True, player='Alex', perm=PermissionLevel.HELPER)
+        src, server = _make_source(is_player=True, player='Alex', perm=PermissionLevel.ADMIN)
 
         _run_tree(tree, src, '!!ms back 1')
         msg = src.reply.call_args[0][0].to_plain_text()
@@ -235,19 +248,71 @@ class Commands(unittest.TestCase):
         self._write_catalog('all', [{'name': 'a_snap', 'created_at': now_ms, 'size_bytes': 2048, 'logical_size_bytes': 8192, 'tick': 10}])
         tree = build_command_tree()
 
-        user_src, user_server = _make_source(is_player=True, player='Bob', perm=PermissionLevel.USER)
-        with self.assertRaises(RequirementNotMet):
-            _run_tree(tree, user_src, '!!ms back g_snap')
-        with self.assertRaises(RequirementNotMet):
-            _run_tree(tree, user_src, '!!ms amake 1')
-        user_server.execute.assert_not_called()
+        # 1. Regular non-OP player (GUEST / USER / HELPER): allowed wand, jmake, pmake, help; denied rollback & other admin commands
+        for perm in (PermissionLevel.GUEST, PermissionLevel.USER, PermissionLevel.HELPER):
+            basic_src, basic_server = _make_source(is_player=True, player='Bob', perm=perm)
+            _run_tree(tree, basic_src, '!!ms help')
+            _run_tree(tree, basic_src, '!!ms wand on')
+            _run_tree(tree, basic_src, '!!ms jmake r1')
+            _run_tree(tree, basic_src, '!!ms pmake 0 0 15 15 in 0 r2')
+            self.assertEqual(basic_server.execute.call_count, 3)
 
-        src, _ = _make_source(is_player=True, player='Alex', perm=PermissionLevel.HELPER)
+            basic_sugs = {s.suggest_input for s in tree._entry_generate_suggestions(basic_src, '!!ms ')}
+            self.assertEqual(basic_sugs, {'help', 'wand', 'jmake', 'pmake'})
+
+            for denied in (
+                '!!ms back g_snap',
+                '!!ms backg g_snap',
+                '!!ms backj r_snap',
+                '!!ms backa a_snap',
+                '!!ms make g2',
+                '!!ms amake a2',
+                '!!ms list',
+                '!!ms listj',
+                '!!ms lista',
+                '!!ms del g_snap',
+                '!!ms confirm',
+                '!!ms abort',
+                '!!ms auto status',
+                '!!ms overworld inspect r_snap',
+            ):
+                with self.assertRaises(RequirementNotMet, msg=f'perm={perm} should be denied: {denied}'):
+                    _run_tree(tree, basic_src, denied)
+
+        # 2. OP level 1 in ops.json is still insufficient (requires OP >= 2)
+        self._write_ops([{'uuid': '0000', 'name': 'OpOne', 'level': 1}])
+        op1_src, _ = _make_source(is_player=True, player='OpOne', perm=PermissionLevel.USER)
+        with self.assertRaises(RequirementNotMet):
+            _run_tree(tree, op1_src, '!!ms back g_snap')
+        with self.assertRaises(RequirementNotMet):
+            _run_tree(tree, op1_src, '!!ms list')
+
+        # 3. OP level 2 in ops.json grants full admin access even if MCDR level is GUEST
+        self._write_ops([
+            {'uuid': '0000', 'name': 'OpOne', 'level': 1},
+            {'uuid': '0001', 'name': 'OpTwo', 'level': 2},
+        ])
+        op2_src, op2_server = _make_source(is_player=True, player='optwo', perm=PermissionLevel.GUEST)
+        _run_tree(tree, op2_src, '!!ms list')
+        _run_tree(tree, op2_src, '!!ms make g2')
+        op2_server.execute.assert_called_with('mslive @optwo make g2')
+        op2_sugs = {s.suggest_input for s in tree._entry_generate_suggestions(op2_src, '!!ms ')}
+        self.assertIn('back', op2_sugs)
+        self.assertIn('backa', op2_sugs)
+        self.assertIn('amake', op2_sugs)
+
+        # Revoking OP in ops.json immediately revokes admin access (cache auto-invalidates)
+        self._write_ops([{'uuid': '0000', 'name': 'OpOne', 'level': 1}])
+        with self.assertRaises(RequirementNotMet):
+            _run_tree(tree, op2_src, '!!ms back g_snap')
+
+        # 4. MCDR ADMIN without OP has full access & complete CommandSuggest
+        src, _ = _make_source(is_player=True, player='Alex', perm=PermissionLevel.ADMIN)
         root_sugs = {s.suggest_input for s in tree._entry_generate_suggestions(src, '!!ms ')}
         for expected in (
-            'list', 'listj', 'lista', 'back', 'backg', 'backj', 'backa',
-            'del', 'delg', 'delj', 'dela', 'showg', 'showj', 'showa',
-            'confirm', 'abort', 'pmake', 'make', 'amake', 'jmake', 'wand', 'help',
+            'list', 'listj', 'lista', 'listu', 'back', 'backg', 'backj', 'backa', 'backu',
+            'del', 'delg', 'delj', 'dela', 'delu', 'showg', 'showj', 'showa', 'showu',
+            'confirm', 'abort', 'pmake', 'make', 'amake', 'jmake', 'wand', 'help', 'auto',
         ):
             self.assertIn(expected, root_sugs)
 
@@ -258,6 +323,109 @@ class Commands(unittest.TestCase):
         self.assertEqual({s.suggest_input for s in tree._entry_generate_suggestions(src, '!!ms dela ')}, {'a_snap'})
         self.assertEqual({s.suggest_input for s in tree._entry_generate_suggestions(src, '!!ms showa ')}, {'a_snap'})
         self.assertEqual({s.suggest_input for s in tree._entry_generate_suggestions(src, '!!ms pmake 0 0 15 15 in ')}, {'0', '-1', '1'})
+
+    def test_custom_permission_config_overrides(self):
+        tree = build_command_tree()
+        self._write_ops([{'uuid': '0002', 'name': 'OpTwo', 'level': 2}])
+        self._write_catalog('region', [{'name': 'r1', 'created_at': 1000, 'size_bytes': 128, 'tick': 1,
+                                        'dimension': 'minecraft:overworld', 'lo': [0, 0, 0], 'hi': [1, 1, 1]}])
+
+        user_src, _ = _make_source(is_player=True, player='Bob', perm=PermissionLevel.USER)
+        op2_src, _ = _make_source(is_player=True, player='OpTwo', perm=PermissionLevel.USER)
+
+        # Custom config: allow listj for basic players, raise mc_op_level to 3, accept string MCDR level name
+        ms.set_permission_config({
+            'basic_mcdr_level': 'user',
+            'admin_mcdr_level': 'admin',
+            'allow_mc_op': True,
+            'mc_op_level': 3,
+            'basic_commands': ['help', 'wand', 'jmake', 'pmake', 'listj'],
+        })
+        _run_tree(tree, user_src, '!!ms listj')
+        self.assertIn('r1', user_src.reply.call_args[0][0].to_plain_text())
+        with self.assertRaises(RequirementNotMet):
+            _run_tree(tree, op2_src, '!!ms backj r1')
+
+        # Loading config via on_load applies returned dict
+        server = Mock()
+        server.get_mcdr_config.return_value = {'working_directory': str(self.server_dir)}
+        server.load_config_simple.return_value = {
+            'permissions': {
+                'allow_mc_op': False,
+                'mc_op_level': 2,
+                'basic_mcdr_level': 0,
+                'admin_mcdr_level': 3,
+                'basic_commands': ['help', 'wand', 'jmake', 'pmake'],
+            }
+        }
+        on_load(server, None)
+        server.load_config_simple.assert_called_once_with('config.json', failure_policy='raise')
+        with self.assertRaises(RequirementNotMet):
+            _run_tree(tree, op2_src, '!!ms list')
+
+    def test_permission_overrides_help_and_suggestions(self):
+        ms.set_permission_config({
+            'basic_mcdr_level': 'user',
+            'basic_commands': ['help', 'listj', 'wand', 'make'],
+            'admin_commands': ['make'],
+        })
+        tree = build_command_tree()
+        user, server = _make_source(is_player=True, player='Bob', perm=PermissionLevel.USER)
+        guest, _ = _make_source(is_player=True, player='Guest', perm=PermissionLevel.GUEST)
+        with self.assertRaises(RequirementNotMet):
+            _run_tree(tree, guest, '!!ms wand on')
+        _run_tree(tree, user, '!!ms help')
+        help_text = user.reply.call_args[0][0].to_plain_text()
+        self.assertIn('!!ms listj', help_text)
+        self.assertNotIn('!!ms jmake', help_text)
+        self.assertNotIn('!!ms make', help_text)
+        self.assertEqual({s.suggest_input for s in tree._entry_generate_suggestions(user, '!!ms ')},
+                         {'help', 'listj', 'wand'})
+        for cmd in ['make name', 'auto jmake off', 'deljp 1-3', 'delap 1-3', 'delp 1-3',
+                    'backu name', 'the_end restore name CONFIRM']:
+            with self.assertRaises(RequirementNotMet, msg=cmd):
+                _run_tree(tree, user, '!!ms ' + cmd)
+        self.assertFalse(list(tree._entry_generate_suggestions(user, '!!ms backj ')))
+        server.execute.assert_not_called()
+
+    def test_bad_permission_config_does_not_grant_access_or_overwrite_file(self):
+        server = Mock()
+        server.get_mcdr_config.return_value = {'working_directory': str(self.server_dir)}
+        self._write_ops([{'name': 'Alice', 'level': 4}])
+        player, _ = _make_source(is_player=True, player='Alice', perm=PermissionLevel.ADMIN)
+        console, _ = _make_source(is_console=True, perm=PermissionLevel.GUEST)
+        for bad in [None, {'permissions': {'admin_mcdr_level': -1}},
+                    {'permissions': {'allow_mc_op': 'false'}}, {'permissions': {'mc_op_level': 0}}]:
+            with self.subTest(bad=bad):
+                server.load_config_simple.return_value = bad
+                on_load(server, None)
+                tree = server.register_command.call_args[0][0]
+                for cmd in ('!!ms list', '!!ms wand on'):
+                    with self.assertRaises(RequirementNotMet):
+                        _run_tree(tree, player, cmd)
+                _run_tree(tree, console, '!!ms help')
+                _run_tree(tree, console, '!!ms list')
+                server.save_config_simple.assert_not_called()
+
+    def test_pending_restore_and_delete_are_bound_to_requester(self):
+        self._write_catalog('global', [{'name': 'one', 'created_at': 1}, {'name': 'two', 'created_at': 2}])
+        tree = build_command_tree()
+        alice, server = _make_source(is_player=True, player='Alice', perm=PermissionLevel.USER)
+        bob, other = _make_source(is_player=True, player='Bob')
+        self._write_ops([{'name': 'Alice', 'level': 2}])
+        for action in ['backg', 'delg']:
+            _run_tree(tree, alice, '!!ms ' + action + ' one')
+            _run_tree(tree, bob, '!!ms delg two')
+            _run_tree(tree, bob, '!!ms confirm')
+            self.assertEqual(ms._pending_op['owner'], 'Alice')
+            self.assertEqual(ms._pending_op['name'], 'one')
+            other.execute.assert_not_called()
+            _run_tree(tree, alice, '!!ms abort')
+        _run_tree(tree, alice, '!!ms delg one')
+        self._write_ops([])
+        with self.assertRaises(RequirementNotMet):
+            _run_tree(tree, alice, '!!ms confirm')
+        server.execute.assert_not_called()
 
     def _auto_bridge(self, server, world=None):
         commands = []
@@ -593,7 +761,7 @@ class Commands(unittest.TestCase):
     def test_amake_incremental_dedup_lista_showa_and_dela_gc(self):
         world = self._create_sample_world('world2')
         tree = build_command_tree()
-        src, server = _make_source(is_player=True, player='Alex', perm=PermissionLevel.HELPER)
+        src, server = _make_source(is_player=True, player='Alex', perm=PermissionLevel.ADMIN)
         server.is_server_running.return_value = True
 
         executed = []
@@ -697,7 +865,7 @@ class Commands(unittest.TestCase):
         (world / 'datapacks').rmdir()
 
         tree = build_command_tree()
-        src, server = _make_source(is_player=True, player='Alex', perm=PermissionLevel.HELPER)
+        src, server = _make_source(is_player=True, player='Alex', perm=PermissionLevel.ADMIN)
         server.is_server_running.return_value = True
 
         lifecycle = []
@@ -745,7 +913,7 @@ class Commands(unittest.TestCase):
         any_blob.unlink()
 
         tree = build_command_tree()
-        src, server = _make_source(is_player=True, player='Alex', perm=PermissionLevel.HELPER)
+        src, server = _make_source(is_player=True, player='Alex', perm=PermissionLevel.ADMIN)
         server.is_server_running.return_value = True
 
         ms.COUNTDOWN_SECONDS = 1
@@ -763,7 +931,7 @@ class Commands(unittest.TestCase):
                                         'dimension': 'minecraft:overworld', 'lo': [0, 0, 0], 'hi': [1, 1, 1]}])
         self._write_catalog('all', [{'name': 'same', 'created_at': now_ms, 'size_bytes': 1024, 'logical_size_bytes': 4096, 'tick': 10}])
         tree = build_command_tree()
-        src, _ = _make_source(is_player=True, player='Alex', perm=PermissionLevel.HELPER)
+        src, _ = _make_source(is_player=True, player='Alex', perm=PermissionLevel.ADMIN)
 
         _run_tree(tree, src, '!!ms back same')
         msg = src.reply.call_args[0][0].to_plain_text()

@@ -2,7 +2,43 @@
 
 [首页](../README.md) · [操作示例 / Examples](../examples/README.md) · [实现与测试](development.md)
 
-在游戏聊天框或 MCDR 控制台逐条输入命令。玩家需要 helper 及以上权限，选区操作需要在线玩家。用 `!!ms help`、`!!ms auto help` 查看帮助。备份名使用 1 至 48 个英文字母、数字、下划线或连字符。建议使用 `drill_01` 这样的名称，避开删除区间的写法。
+在游戏聊天框或 MCDR 控制台逐条输入命令。选区操作需要在线玩家。用 `!!ms help`、`!!ms auto help` 查看帮助。备份名使用 1 至 48 个英文字母、数字、下划线或连字符。建议使用 `drill_01` 这样的名称，避开删除区间的写法。
+
+## 命令权限
+
+插件 `0.6.2-alpha` 起，`!!ms` 默认按两级权限分配。管理员也能执行基础命令。
+
+| 使用者 | 默认可用命令 |
+|---|---|
+| 所有玩家，含 guest、user 和 helper | `!!ms help`、`!!ms wand`、`!!ms jmake`、`!!ms pmake` |
+| MCDR admin（3）及以上，或 Minecraft OP 等级 ≥ 2 | 另可查看列表和详情、创建全局或完全备份、管理自动任务、回档、Undo、删除、确认及取消 |
+| MCDR 控制台 | 全部管理命令。粘液球选区需由游戏内玩家操作 |
+
+`!!ms confirm` 只能由发起操作的同一玩家或原控制台执行。管理员可用 `!!ms abort` 取消待确认或倒计时中的操作。OP 等级按服务端 `ops.json` 中的玩家名匹配，忽略大小写，不校验 UUID。若服务器无法可靠验证玩家名，建议关闭 OP 授权并限制区域备份权限。
+
+首次加载插件会生成 `config/machine_state/config.json`。修改后在 MCDR 控制台执行 `!!MCDR plugin reload machine_state`。权限配置读取或校验失败时，插件仅接受控制台命令。检查日志并修复后重新加载。
+
+### 自定义权限示例
+
+以下配置允许所有玩家查看帮助、使用粘液球和新建区域备份，并额外开放区域列表。管理命令仅允许 MCDR admin 及以上和控制台使用。
+
+```json
+{
+  "permissions": {
+    "basic_mcdr_level": "guest",
+    "admin_mcdr_level": "admin",
+    "allow_mc_op": false,
+    "mc_op_level": 2,
+    "basic_commands": ["help", "wand", "jmake", "pmake", "listj"]
+  }
+}
+```
+
+- MCDR 等级接受名称或数字，依次为 guest（0）、user（1）、helper（2）、admin（3）、owner（4）。希望限制大范围备份时，可将 `basic_mcdr_level` 提高到 `helper`，或把 `pmake` 从基础命令移出。
+- `allow_mc_op` 默认开启，`mc_op_level` 可设为 1 至 4。关闭后只看 MCDR 权限。
+- `basic_commands` 填写不带 `!!ms` 的命令名，未列入的命令默认需要管理权限。显式填写的 `admin_commands` 优先。编辑自动生成的配置时，将命令放入基础列表也要从管理列表移除。
+- `auto` 控制整组自动命令，包含回档、删除和清理策略。别名单独判断。不要把整组管理命令开放给不可信的玩家。
+- 此权限表适用于 MCDR 的 `!!ms` 入口。服务端控制台的 `mslive` 独立运行。
 
 ## 手动备份和 Undo
 
