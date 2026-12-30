@@ -1,0 +1,50 @@
+plugins {
+    id 'net.fabricmc.fabric-loom-remap' version '1.20.2'
+}
+group = 'dev.machinestate'
+version = '0.1.0-alpha+1.21.11'
+tasks.named('jar') {
+    from('LICENSE')
+}
+loom {
+    accessWidenerPath = file("src/main/resources/machinestate.accesswidener")
+    splitEnvironmentSourceSets()
+    mods { machinestate { sourceSet sourceSets.main } }
+    runs {
+        server {
+            vmArgs '-Xmx4G', '-XX:ActiveProcessorCount=6'
+            if (project.hasProperty('bench')) {
+                vmArgs '-Dmachinestate.bench=true', '-Dmachinestate.experimental=true'
+                programArgs '--world', 'ms-bench-' + UUID.randomUUID().toString()
+                if (project.hasProperty('realTicks')) vmArg '-Dmachinestate.realTicks=true'
+            }
+        }
+    }
+}
+dependencies {
+    minecraft 'com.mojang:minecraft:1.21.11'
+    mappings loom.officialMojangMappings()
+    modImplementation 'net.fabricmc:fabric-loader:0.20.1'
+    modImplementation 'net.fabricmc.fabric-api:fabric-api:0.141.7+1.21.11'
+    modLocalRuntime fileTree('local/mods') { include '*.jar' }
+    if (project.hasProperty('tis')) modLocalRuntime fileTree('local/tis') { include '*.jar' }
+}
+if (project.hasProperty('bench')) {
+    tasks.named('runServer') {
+        def result = file('run/bench-result.txt')
+        doFirst {
+            ['bed.nbt','ilm.nbt','isolated-test.flag'].each {
+                if (!file("run/$it").isFile()) throw new GradleException("Missing run/$it")
+            }
+            result.text = 'RUNNING'
+        }
+        doLast {
+            if (!result.text.endsWith("PASS\n") && !result.text.endsWith("PASS\r\n"))
+                throw new GradleException("Machine replay did not pass. See the first BENCH FAILED in the server log.")
+        }
+    }
+}
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release = 21
+}

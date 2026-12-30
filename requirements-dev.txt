@@ -1,0 +1,6 @@
+# MCDR command tests
+mcdreforged>=2.12.0
+
+# Optional Litematica fixture conversion
+nbtlib
+numpy

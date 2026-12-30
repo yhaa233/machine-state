@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "machinestate",
+  "version": "0.1.0-alpha+1.21.11",
+  "name": "Machine State",
+  "license": "LicenseRef-MITNC-1.0",
+  "authors": ["yhaa233"],
+  "environment": "server",
+  "accessWidener": "machinestate.accesswidener",
+  "entrypoints": {
+    "main": [
+      "dev.machinestate.MachineState"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=0.18.0",
+    "minecraft": "1.21.11",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}
